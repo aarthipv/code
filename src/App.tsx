@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
 
-const assets = './on7/'
+const assets = '/on7/'
 const activities = [
   { name: 'Yoga', note: 'Find your balance' },
   { name: 'Running', note: 'Go the distance' },
