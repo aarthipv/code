@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
+import { addShopifyCartLine, createShopifyCart, fetchShopifyCart, fetchShopifyProducts, removeShopifyCartLine, shopifyConfigured, updateShopifyCartLine } from './shopify'
+import type { ShopifyCart, ShopifyCartLine, ShopifyProduct } from './shopify'
 
 const assets = '/on7/'
 const activities = [
@@ -23,8 +25,10 @@ const collections = {
   shop: { heading: 'Shop All', line: 'Considered essentials for all the ways you move.', categories: ['T-shirts', 'Tank Tops', 'Sports Bras', 'Leggings', 'Shorts', 'Tops', 'Joggers', 'Jackets', 'Matching Sets'] },
 }
 type Page = 'home' | keyof typeof collections
-type Product = { id: number; name: string; group: 'men' | 'women'; category: string; price: number; colors: string[]; sizes: string[]; activity: string[]; feel: string; edit: 'Bestsellers' | 'New Arrivals'; description: string }
-const products: Product[] = [
+type ProductVariant = { id: string; color: string; size: string; available: boolean; price: number; currencyCode: string; imageUrl?: string }
+type Product = { id: number; shopifyProductId?: string; handle?: string; name: string; group: 'men' | 'women'; category: string; price: number; currencyCode: string; colors: string[]; sizes: string[]; activity: string[]; feel: string; edit: 'Bestsellers' | 'New Arrivals'; description: string; images: string[]; variants: ProductVariant[]; hasColorOption: boolean; hasSizeOption: boolean }
+type DemoProduct = Omit<Product, 'currencyCode' | 'images' | 'variants' | 'hasColorOption' | 'hasSizeOption'>
+const demoProducts: DemoProduct[] = [
   { id: 1, name: 'Form High-Rise Legging', group: 'women', category: 'Leggings', price: 108, colors: ['Midnight Navy', 'Black', 'Umber'], sizes: sizes.slice(0, 4), activity: ['Yoga', 'Training'], feel: 'Compressive', edit: 'Bestsellers', description: 'A smooth high rise and four-way stretch that stays close without restricting your stride.' },
   { id: 2, name: 'Motion Training Tee', group: 'men', category: 'T-shirts', price: 64, colors: ['Midnight Navy', 'Charcoal', 'Ivory'], sizes: sizes.slice(1), activity: ['Running', 'Training'], feel: 'Breathable', edit: 'Bestsellers', description: 'A breathable everyday training tee with a clean neckline and a close, easy fit.' },
   { id: 3, name: 'Align Longline Bra', group: 'women', category: 'Sports Bras', price: 68, colors: ['Umber', 'Black', 'Sand'], sizes: sizes.slice(0, 4), activity: ['Yoga', 'Training'], feel: 'Compressive', edit: 'Bestsellers', description: 'A longline silhouette with gentle support and a wide underband that sits flat.' },
@@ -38,6 +42,7 @@ const products: Product[] = [
   { id: 11, name: 'Form Studio Short', group: 'women', category: 'Shorts', price: 72, colors: ['Black', 'Midnight Navy', 'Umber'], sizes, activity: ['Yoga', 'Training'], feel: 'Lightweight', edit: 'Bestsellers', description: 'A clean, high-rise studio short that moves between warm-ups and cool-downs.' },
   { id: 12, name: 'Align Studio Set', group: 'women', category: 'Matching Sets', price: 158, colors: ['Sand', 'Umber', 'Midnight Navy'], sizes: sizes.slice(0, 4), activity: ['Yoga', 'Lounge'], feel: 'Breathable', edit: 'New Arrivals', description: 'A coordinated longline bra and high-rise legging with a smooth, breathable finish.' },
 ]
+const productsWithDefaults: Product[] = demoProducts.map(product => ({ ...product, currencyCode: 'USD', images: [], variants: [], hasColorOption: true, hasSizeOption: true }))
 // Placeholder product content keyed by feel — replace with real product data (e.g. Shopify metafields).
 const fabrics: Record<string, { fabric: string; details: string[] }> = {
   Compressive: { fabric: 'Sculpt knit: 76% recycled nylon, 24% elastane', details: ['Four-way stretch with a held-in, supportive feel', 'Sweat-wicking and quick-drying', 'Flatlock seams to reduce chafe', 'Squat-proof, opaque coverage'] },
@@ -69,10 +74,57 @@ const sizeGuide = {
   men: { columns: ['Chest', 'Waist', 'Hip'], rows: { XS: ['84–88', '70–74', '84–88'], S: ['89–94', '75–79', '89–94'], M: ['95–100', '80–85', '95–100'], L: ['101–107', '86–92', '101–107'], XL: ['108–114', '93–99', '108–114'] } },
 } as const
 const slugify = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-const productPath = (product: Product) => `#/products/${slugify(product.name)}`
+const productPath = (product: Product) => `#/products/${product.handle || slugify(product.name)}`
 const productHref = (product: Product, color?: string) => `${productPath(product)}${color && color !== product.colors[0] ? `?${new URLSearchParams({ colour: color })}` : ''}`
-const findProduct = (slug: string) => products.find(p => slugify(p.name) === slug)
+const findProduct = (allProducts: Product[], slug: string) => allProducts.find(p => (p.handle || slugify(p.name)) === slug || slugify(p.name) === slug)
 const catalog = (page: keyof typeof collections = 'shop', key = '', value = '') => `#/${page}${key ? `?${new URLSearchParams({ [key]: value })}` : ''}`
+
+function mapShopifyProduct(source: ShopifyProduct, index: number): Product {
+  const tags = source.tags.map(tag => tag.trim().toLowerCase())
+  const allText = `${source.title} ${source.productType} ${tags.join(' ')}`.toLowerCase()
+  const option = (pattern: RegExp) => source.options.find(item => pattern.test(item.name))
+  const colorOption = option(/colou?r/i)
+  const sizeOption = option(/size/i)
+  const inferCategory = () => {
+    const known = ['Sports Bras', 'Leggings', 'T-shirts', 'Tank Tops', 'Shorts', 'Joggers', 'Tops', 'Jackets', 'Matching Sets']
+    return known.find(value => allText.includes(value.toLowerCase())) || source.productType || 'Apparel'
+  }
+  const categoryTag = source.tags.find(tag => tag.toLowerCase().startsWith('category:'))
+  const isWomen = tags.some(tag => tag === 'women' || tag === 'gender:women') || /\bwomen\b|\bwomens\b/.test(allText)
+  const isMen = tags.some(tag => tag === 'men' || tag === 'gender:men') || /\bmen\b|\bmens\b/.test(allText)
+  const group = isWomen ? 'women' : isMen ? 'men' : 'women'
+  const activity = activities.map(item => item.name).filter(name => tags.includes(`activity:${name.toLowerCase()}`) || tags.includes(`activity_${name.toLowerCase()}`))
+  const feel = (['Compressive', 'Relaxed', 'Breathable', 'Lightweight'] as const).find(name => tags.includes(`feel:${name.toLowerCase()}`) || tags.includes(`feel_${name.toLowerCase()}`)) || 'Breathable'
+  const colorsForProduct = colorOption?.values.length ? colorOption.values : ['Standard']
+  const sizesForProduct = sizeOption?.values.length ? sizeOption.values : ['One Size']
+  const variants = source.variants.edges.map(({ node }) => {
+    const color = node.selectedOptions.find(item => /colou?r/i.test(item.name))?.value || 'Standard'
+    const size = node.selectedOptions.find(item => /size/i.test(item.name))?.value || 'One Size'
+    return { id: node.id, color, size, available: node.availableForSale, price: Number(node.price.amount), currencyCode: node.price.currencyCode, imageUrl: node.image?.url || undefined }
+  })
+  const imageUrls = source.images.edges.map(edge => edge.node.url).filter(Boolean)
+  if (!imageUrls.length && source.featuredImage?.url) imageUrls.push(source.featuredImage.url)
+  return {
+    id: index + 1,
+    shopifyProductId: source.id,
+    handle: source.handle,
+    name: source.title,
+    group,
+    category: categoryTag ? categoryTag.split(':').slice(1).join(':').trim() : inferCategory(),
+    price: Number(source.priceRange.minVariantPrice.amount),
+    currencyCode: source.priceRange.minVariantPrice.currencyCode,
+    colors: colorsForProduct,
+    sizes: sizesForProduct,
+    activity: activity.length ? activity : ['Training'],
+    feel,
+    edit: tags.includes('bestseller') || tags.includes('edit:bestseller') ? 'Bestsellers' : 'New Arrivals',
+    description: source.description || 'Designed for movement, comfort and everyday wear.',
+    images: imageUrls,
+    variants,
+    hasColorOption: Boolean(colorOption),
+    hasSizeOption: Boolean(sizeOption),
+  }
+}
 function getRoute() {
   const [path = '', query] = window.location.hash.slice(2).split('?')
   const filters = new URLSearchParams(query)
@@ -81,7 +133,7 @@ function getRoute() {
   const page: Page = path === 'men' || path === 'women' || path === 'shop' ? path : 'home'
   return { page, slug: '', filters, hash }
 }
-const money = (value: number) => `$${value.toLocaleString('en-US')}`
+const money = (value: number, currencyCode = 'USD') => new Intl.NumberFormat('en-IN', { style: 'currency', currency: currencyCode, maximumFractionDigits: 2 }).format(value)
 const shell = 'mx-auto w-full max-w-[1600px] px-5 sm:px-9 lg:px-16'
 const eyebrow = 'text-[12px] font-semibold uppercase tracking-[.22em]'
 const heading = 'font-display text-[clamp(2.75rem,5vw,5rem)] leading-[.96] tracking-[-.045em]'
@@ -112,13 +164,20 @@ function Photo({ name, alt, className = '', eager = false }: { name: string; alt
   return failed ? <div role="img" aria-label={alt || 'ON7 editorial'} className={`${className} grid place-items-center bg-[#c9c2b6] text-ink`}><span className="text-2xl font-semibold tracking-[-.11em]">ON7</span></div> :
     <img className={className} src={`${assets}${name}.webp`} alt={alt} loading={eager ? 'eager' : 'lazy'} onError={() => setFailed(true)} />
 }
+function ProductImage({ product, alt, className = '', eager = false }: { product: Product; alt: string; className?: string; eager?: boolean }) {
+  const [failed, setFailed] = useState(false)
+  const src = product.images[0]
+  if (src && !failed) return <img src={src} alt={alt} className={className} loading={eager ? 'eager' : 'lazy'} onError={() => setFailed(true)} />
+  if (product.shopifyProductId) return <div role="img" aria-label={alt || 'ON7 product image unavailable'} className={`${className} grid place-items-center bg-[#dedbd6] text-ink`}><span className="text-xl font-semibold tracking-[-.11em]">ON7</span></div>
+  return <Photo name={`p${product.id}`} alt={alt} className={className} eager={eager} />
+}
 function Wordmark({ className = '' }: { className?: string }) {
   return <a href="#/" aria-label="ON7 home" className={`inline-flex min-h-11 items-center font-bold leading-none tracking-[-.115em] ${className}`}>ON7</a>
 }
 function Swatches({ product, value, setValue }: { product: Product; value: string; setValue: (v: string) => void }) {
   return <div className="flex flex-wrap" aria-label="Colours">{product.colors.map(color => (
     <button key={color} type="button" title={color} aria-label={color} aria-pressed={color === value} onClick={() => setValue(color)} className="grid size-11 place-items-center">
-      <span className={`size-[18px] rounded-full border border-black/25 ${color === value ? 'ring-1 ring-ink ring-offset-[3px]' : ''}`} style={{ background: colors[color] }} />
+      <span className={`size-[18px] rounded-full border border-black/25 ${color === value ? 'ring-1 ring-ink ring-offset-[3px]' : ''}`} style={{ background: colors[color] || '#b7b2a8' }} />
     </button>
   ))}</div>
 }
@@ -127,19 +186,19 @@ function ProductCard({ product }: { product: Product }) {
   const href = productHref(product, color)
   return <article>
     <a href={href} className="group relative block aspect-[.84] w-full overflow-hidden bg-[#dedbd6]" aria-label={`View ${product.name}`}>
-      <Photo name={`p${product.id}`} alt={product.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.035]" />
+      <ProductImage product={product} alt={product.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.035]" />
       <span className="absolute top-3 left-3 bg-paper px-2.5 py-1.5 text-xs font-semibold">{product.edit === 'Bestsellers' ? 'Bestseller' : 'New'}</span>
       <span className="absolute right-3 bottom-3 grid size-11 place-items-center bg-paper text-ink"><Icon name="arrow" size={18} /></span>
     </a>
     <div className="mt-3 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-sm">
-      <a href={href} className="min-h-11 py-2 font-semibold hover:underline">{product.name}</a><span>{money(product.price)}</span>
+      <a href={href} className="min-h-11 py-2 font-semibold hover:underline">{product.name}</a><span>{money(product.price, product.currencyCode)}</span>
     </div>
     <p className="text-sm text-muted">{color}</p>
     <div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>
   </article>
 }
 
-function Home({ fit }: { fit: () => void }) {
+function Home({ fit, products }: { fit: () => void; products: Product[] }) {
   const [edit, setEdit] = useState<Product['edit']>('Bestsellers')
   return <>
     <section className="relative isolate flex min-h-[555px] items-center overflow-hidden bg-[#262b30] text-white sm:min-h-[575px] lg:min-h-[600px]">
@@ -206,7 +265,7 @@ function Home({ fit }: { fit: () => void }) {
   </>
 }
 
-function Collection({ page, routeFilters }: { page: keyof typeof collections; routeFilters: URLSearchParams }) {
+function Collection({ page, routeFilters, products }: { page: keyof typeof collections; routeFilters: URLSearchParams; products: Product[] }) {
   const { heading: title, line, categories } = collections[page]
   const [filter, setFilter] = useState(() => Object.fromEntries(routeFilters))
   const [sort, setSort] = useState('Featured')
@@ -224,10 +283,10 @@ function Collection({ page, routeFilters }: { page: keyof typeof collections; ro
     (!filter.colour || p.colors.includes(filter.colour)) &&
     (!filter.activity || p.activity.includes(filter.activity)) &&
     (!filter.feel || p.feel === filter.feel) &&
-    (!filter.price || (filter.price === 'Under $100' ? p.price < 100 : p.price >= 100)),
+    (!filter.price || (filter.price === 'Under ₹5,000' ? p.price < 5000 : p.price >= 5000)),
   ).sort((a, b) => sort === 'Price: low to high' ? a.price - b.price : sort === 'Price: high to low' ? b.price - a.price : sort === 'Newest' ? Number(b.edit === 'New Arrivals') - Number(a.edit === 'New Arrivals') || b.id - a.id : a.id - b.id)
   const filterFields: [string, string, string[]][] = [
-    ['size', 'Size', sizes], ['colour', 'Colour', Object.keys(colors)], ['price', 'Price', ['Under $100', '$100 and above']], ['activity', 'Activity', activities.map(a => a.name)], ['feel', 'Feel', feels.map(f => f.name)],
+    ['size', 'Size', sizes], ['colour', 'Colour', Object.keys(colors)], ['price', 'Price', ['Under ₹5,000', '₹5,000 and above']], ['activity', 'Activity', activities.map(a => a.name)], ['feel', 'Feel', feels.map(f => f.name)],
   ]
   return <>
     <section className={`relative isolate flex min-h-[330px] items-center overflow-hidden sm:min-h-[410px] ${page === 'shop' ? 'bg-ink' : 'bg-[#32383c]'} text-white`}>
@@ -253,7 +312,7 @@ function Stars({ rating, size = 'text-sm' }: { rating: number; size?: string }) 
   return <span className={`${size} tracking-[.15em]`} aria-label={`${rating} out of 5 stars`}>{'★'.repeat(Math.round(rating))}<span className="text-line">{'★'.repeat(5 - Math.round(rating))}</span></span>
 }
 
-function ProductPage({ product, initialColor, add }: { product: Product; initialColor: string | null; add: (product: Product, color: string, size: string) => void }) {
+function ProductPage({ product, allProducts, initialColor, add }: { product: Product; allProducts: Product[]; initialColor: string | null; add: (product: Product, color: string, size: string) => void }) {
   const [color, setColorState] = useState(initialColor && product.colors.includes(initialColor) ? initialColor : product.colors[0])
   const [size, setSize] = useState('')
   const [image, setImage] = useState(0)
@@ -264,13 +323,17 @@ function ProductPage({ product, initialColor, add }: { product: Product; initial
   const reviews = reviewsByFeel[product.feel]
   const average = reviews.reduce((total, r) => total + r.rating, 0) / reviews.length
   const chart = sizeGuide[product.group]
-  const gallery = [
-    { name: `p${product.id}`, alt: `${product.name} in ${product.colors[0]}` },
-    { name: 'fabric', alt: 'Close-up of ON7 performance knit' },
-    { name: product.activity[0].toLowerCase(), alt: `ON7 ${product.activity[0].toLowerCase()} editorial` },
-    { name: product.group, alt: `ON7 ${product.group}’s editorial` },
+  const selectedVariant = product.variants.find(v => v.available && (!product.hasColorOption || v.color === color) && (!product.hasSizeOption || v.size === size))
+  const displayPrice = selectedVariant?.price ?? product.price
+  const displayCurrency = selectedVariant?.currencyCode ?? product.currencyCode
+  const sizeIsAvailable = (candidate: string) => product.variants.length === 0 || product.variants.some(v => v.available && (!product.hasColorOption || v.color === color) && (!product.hasSizeOption || v.size === candidate))
+  const gallery = product.images.length ? product.images.map((url, index) => ({ url, name: `product-${index}`, alt: `${product.name} image ${index + 1}` })) : product.shopifyProductId ? [{ name: 'shopify-placeholder', alt: `${product.name} product image`, url: '' }] : [
+    { name: `p${product.id}`, alt: `${product.name} in ${product.colors[0]}`, url: '' },
+    { name: 'fabric', alt: 'Close-up of ON7 performance knit', url: '' },
+    { name: product.activity[0].toLowerCase(), alt: `ON7 ${product.activity[0].toLowerCase()} editorial`, url: '' },
+    { name: product.group, alt: `ON7 ${product.group}’s editorial`, url: '' },
   ]
-  const related = products
+  const related = allProducts
     .filter(p => p.id !== product.id)
     .map(p => ({ p, score: (p.group === product.group ? 2 : 0) + (p.category === product.category ? 2 : 0) + (p.feel === product.feel ? 1 : 0) + p.activity.filter(a => product.activity.includes(a)).length }))
     .sort((a, b) => b.score - a.score || a.p.id - b.p.id)
@@ -297,11 +360,11 @@ function ProductPage({ product, initialColor, add }: { product: Product; initial
         <div className="flex min-w-0 flex-col-reverse gap-3 sm:flex-row">
           <div className="flex gap-2 overflow-x-auto sm:w-20 sm:flex-col sm:overflow-visible" aria-label="Product images">
             {gallery.map((img, i) => <button key={img.name} type="button" onClick={() => setImage(i)} aria-label={`Show image ${i + 1}: ${img.alt}`} aria-pressed={image === i} className={`aspect-[.84] w-16 shrink-0 overflow-hidden border sm:w-full ${image === i ? 'border-ink' : 'border-transparent opacity-75 hover:opacity-100'}`}>
-              <Photo name={img.name} alt="" className="h-full w-full object-cover" />
+              {img.url ? <img src={img.url} alt="" className="h-full w-full object-cover" /> : product.shopifyProductId ? <span className="grid h-full place-items-center bg-[#dedbd6] text-sm font-semibold">ON7</span> : <Photo name={img.name} alt="" className="h-full w-full object-cover" />}
             </button>)}
           </div>
           <div className="relative flex-1 overflow-hidden bg-[#dedbd6]">
-            <Photo key={gallery[image].name} name={gallery[image].name} alt={gallery[image].alt} eager className="aspect-[.84] h-full w-full object-cover" />
+            {gallery[image].url ? <img key={gallery[image].url} src={gallery[image].url} alt={gallery[image].alt} className="aspect-[.84] h-full w-full object-cover" /> : product.shopifyProductId ? <div role="img" aria-label={gallery[image].alt} className="grid aspect-[.84] h-full w-full place-items-center bg-[#dedbd6] text-2xl font-semibold tracking-[-.11em]">ON7</div> : <Photo key={gallery[image].name} name={gallery[image].name} alt={gallery[image].alt} eager className="aspect-[.84] h-full w-full object-cover" />}
             <span className="absolute top-3 left-3 bg-paper px-2.5 py-1.5 text-xs font-semibold">{product.edit === 'Bestsellers' ? 'Bestseller' : 'New'}</span>
           </div>
         </div>
@@ -309,24 +372,22 @@ function ProductPage({ product, initialColor, add }: { product: Product; initial
           <p className={`${eyebrow} text-muted`}>{product.category} · {product.feel}</p>
           <h1 className="mt-3 font-display text-[clamp(2.5rem,4.5vw,4rem)] leading-[.98] tracking-[-.04em]">{product.name}</h1>
           <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-1">
-            <p className="text-xl font-semibold">{money(product.price)}</p>
+            <p className="text-xl font-semibold">{money(displayPrice, displayCurrency)}</p>
             <a href="#reviews" onClick={e => { e.preventDefault(); document.getElementById('reviews')?.scrollIntoView({ behavior: 'smooth' }) }} className="inline-flex min-h-11 items-center gap-2 text-sm hover:underline"><Stars rating={average} /> {reviews.length} reviews</a>
           </div>
           <p className="mt-4 text-base leading-relaxed text-muted">{product.description}</p>
 
-          <p className="mt-7 text-sm font-semibold">Colour: <span className="font-normal">{color}</span></p>
-          <div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>
-          {color !== product.colors[0] && <p className="text-sm text-muted">Images show {product.colors[0]}.</p>}
+          {product.hasColorOption && <><p className="mt-7 text-sm font-semibold">Colour: <span className="font-normal">{color}</span></p><div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>{color !== product.colors[0] && <p className="text-sm text-muted">Images show {product.colors[0]}.</p>}</>}
 
           <fieldset className="mt-5">
             <div className="mb-2 flex items-center justify-between gap-3">
               <legend className="float-left text-sm font-semibold">Size{size ? `: ${size}` : ''}</legend>
               <button type="button" onClick={openGuide} className="min-h-11 text-sm underline underline-offset-4">Size guide</button>
             </div>
-            <div className="clear-both flex flex-wrap gap-2">{product.sizes.map(s => <button key={s} type="button" aria-pressed={size === s} onClick={() => setSize(s)} className={`h-12 min-w-14 border px-3 text-sm ${size === s ? 'border-ink bg-ink text-white' : 'border-line hover:border-ink'}`}>{s}</button>)}</div>
+            <div className="clear-both flex flex-wrap gap-2">{product.sizes.map(s => <button key={s} type="button" disabled={!sizeIsAvailable(s)} aria-pressed={size === s} onClick={() => setSize(s)} className={`h-12 min-w-14 border px-3 text-sm disabled:cursor-not-allowed disabled:opacity-35 ${size === s ? 'border-ink bg-ink text-white' : 'border-line hover:border-ink'}`}>{s}</button>)}</div>
           </fieldset>
-          <button onClick={() => add(product, color, size)} disabled={!size} className={`${dark} mt-6 w-full disabled:bg-[#dedbd4] disabled:text-muted`}>{size ? 'Add to bag' : 'Select a size'} <Icon name="bag" size={18} /></button>
-          <p className="mt-3 text-sm text-muted">Demo store: checkout is not available.</p>
+          <button onClick={() => add(product, color, size)} disabled={!size || (product.variants.length > 0 && !selectedVariant)} className={`${dark} mt-6 w-full disabled:bg-[#dedbd4] disabled:text-muted`}>{size ? 'Add to bag' : 'Select a size'} <Icon name="bag" size={18} /></button>
+          <p className="mt-3 text-sm text-muted">{shopifyConfigured ? 'Checkout is securely completed through Shopify.' : 'Preview mode: connect Shopify to enable checkout.'}</p>
 
           <div className="mt-8 border-t border-line">
             <details className="group border-b border-line" open>
@@ -343,7 +404,7 @@ function ProductPage({ product, initialColor, add }: { product: Product; initial
                 <p className="mb-3 text-sm text-muted">Body measurements in centimetres. Between sizes? Size up for a more relaxed fit.</p>
                 <div className="overflow-x-auto"><table className="w-full text-left text-sm">
                   <thead><tr className="border-b border-line"><th scope="col" className="py-2 pr-3 font-semibold">Size</th>{chart.columns.map(c => <th key={c} scope="col" className="py-2 pr-3 font-semibold">{c}</th>)}</tr></thead>
-                  <tbody>{product.sizes.map(s => <tr key={s} className={`border-b border-line/60 ${s === size ? 'bg-[#eeeae3]' : ''}`}><th scope="row" className="py-2 pr-3 font-semibold">{s}</th>{chart.rows[s as keyof typeof chart.rows].map((v, i) => <td key={i} className="py-2 pr-3 text-muted">{v}</td>)}</tr>)}</tbody>
+                  <tbody>{product.sizes.map(s => <tr key={s} className={`border-b border-line/60 ${s === size ? 'bg-[#eeeae3]' : ''}`}><th scope="row" className="py-2 pr-3 font-semibold">{s}</th>{(chart.rows[s as keyof typeof chart.rows] || ['—', '—', '—']).map((v, i) => <td key={i} className="py-2 pr-3 text-muted">{v}</td>)}</tr>)}</tbody>
                 </table></div>
               </div>
             </details>
@@ -415,6 +476,11 @@ export default function App() {
   const [search, setSearch] = useState('')
   const [fit, setFit] = useState(feels[0].name)
   const [bag, setBag] = useState<BagItem[]>([])
+  const [products, setProducts] = useState<Product[]>(shopifyConfigured ? [] : productsWithDefaults)
+  const [shopifyCart, setShopifyCart] = useState<ShopifyCart | null>(null)
+  const [shopifyMessage, setShopifyMessage] = useState('')
+  const [shopifyLoading, setShopifyLoading] = useState(shopifyConfigured)
+  const [cartBusy, setCartBusy] = useState(false)
   const dialog = useRef<HTMLDialogElement>(null)
   const panelContent = useRef<HTMLDivElement>(null)
   const label = { search: 'Search ON7', account: 'Your account', bag: 'Shopping bag', fit: 'Find your fit', menu: 'Explore ON7', activities: 'Shop by Activity' }
@@ -424,14 +490,38 @@ export default function App() {
     return () => window.removeEventListener('hashchange', onHash)
   }, [])
   useEffect(() => {
+    if (!shopifyConfigured) return
+    let cancelled = false
+    setShopifyLoading(true)
+    fetchShopifyProducts()
+      .then(items => { if (!cancelled) { setProducts(items.map(mapShopifyProduct)); setShopifyMessage(items.length ? '' : 'No published products were returned. Set products to Active and publish them to the Headless sales channel.') } })
+      .catch(error => { if (!cancelled) setShopifyMessage(error instanceof Error ? error.message : 'Unable to load products from Shopify.') })
+      .finally(() => { if (!cancelled) setShopifyLoading(false) })
+    return () => { cancelled = true }
+  }, [])
+  useEffect(() => {
+    if (!shopifyConfigured) return
+    const savedCartId = window.localStorage.getItem('on7_shopify_cart_id')
+    if (!savedCartId) return
+    let cancelled = false
+    fetchShopifyCart(savedCartId)
+      .then(cart => {
+        if (cancelled) return
+        if (cart) setShopifyCart(cart)
+        else window.localStorage.removeItem('on7_shopify_cart_id')
+      })
+      .catch(() => { if (!cancelled) window.localStorage.removeItem('on7_shopify_cart_id') })
+    return () => { cancelled = true }
+  }, [])
+  useEffect(() => {
     const section = route.hash.slice(2)
     if (route.page === 'home' && ['activity', 'story', 'sustainability'].includes(section)) document.getElementById(section)?.scrollIntoView()
     else window.scrollTo(0, 0)
     if (route.page === 'product') {
-      const current = findProduct(route.slug)
+      const current = findProduct(products, route.slug)
       document.title = current ? `${current.name} — ON7` : 'Product not found — ON7'
     } else document.title = route.page === 'home' ? 'ON7 — Movement, Refined.' : `${collections[route.page].heading} — ON7`
-  }, [route])
+  }, [route, products])
   useEffect(() => {
     const el = dialog.current
     if (panel && el) {
@@ -440,13 +530,43 @@ export default function App() {
       el.querySelector<HTMLElement>(panel === 'search' ? '#catalog-search' : '#dialog-heading')?.focus()
     } else if (el?.open) el.close()
   }, [panel])
-  const add = (product: Product, color: string, size: string) => {
+  const add = async (product: Product, color: string, size: string) => {
     if (!size) return
+    if (shopifyConfigured) {
+      const variant = product.variants.find(item => item.available && (!product.hasColorOption || item.color === color) && (!product.hasSizeOption || item.size === size))
+      if (!variant) { setShopifyMessage('This size and colour combination is currently unavailable in Shopify inventory.'); return }
+      try {
+        setCartBusy(true)
+        const nextCart = shopifyCart
+          ? await addShopifyCartLine(shopifyCart.id, variant.id, 1)
+          : await createShopifyCart(variant.id, 1)
+        window.localStorage.setItem('on7_shopify_cart_id', nextCart.id)
+        setShopifyCart(nextCart)
+        setShopifyMessage('')
+        setPanel('bag')
+      } catch (error) {
+        setShopifyMessage(error instanceof Error ? error.message : 'Unable to add this item to your bag.')
+      } finally { setCartBusy(false) }
+      return
+    }
     const item = { product, color, size, qty: 1 }
     setBag(old => old.some(i => bagKey(i) === bagKey(item)) ? old.map(i => bagKey(i) === bagKey(item) ? { ...i, qty: i.qty + 1 } : i) : [...old, item])
     setPanel('bag')
   }
-  const quantity = bag.reduce((total, item) => total + item.qty, 0)
+  const updateCartLine = async (line: ShopifyCartLine, delta: number) => {
+    if (!shopifyCart) return
+    try {
+      setCartBusy(true)
+      const nextCart = line.quantity + delta <= 0
+        ? await removeShopifyCartLine(shopifyCart.id, line.id)
+        : await updateShopifyCartLine(shopifyCart.id, line.id, line.quantity + delta)
+      setShopifyCart(nextCart)
+      if (nextCart.totalQuantity === 0) window.localStorage.removeItem('on7_shopify_cart_id')
+    } catch (error) {
+      setShopifyMessage(error instanceof Error ? error.message : 'Unable to update the shopping bag.')
+    } finally { setCartBusy(false) }
+  }
+  const quantity = shopifyConfigured ? (shopifyCart?.totalQuantity || 0) : bag.reduce((total, item) => total + item.qty, 0)
   const searchValue = search.trim().toLowerCase()
   const matches = products.filter(p => {
     const terms = `${p.name} ${p.category} ${p.activity.join(' ')} ${p.colors.join(' ')} ${p.feel}`.toLowerCase()
@@ -469,22 +589,29 @@ export default function App() {
         </div>
       </div>
     </header>
+    {shopifyConfigured && (shopifyLoading || shopifyMessage) && <div role="status" className="border-b border-line bg-[#eeeae3] px-5 py-2 text-center text-xs text-muted">{shopifyLoading ? 'Connecting to the ON7 collection…' : `Shopify connection notice: ${shopifyMessage}`}</div>}
     <main id="main" tabIndex={-1}>{route.page === 'product' ? (() => {
-      const current = findProduct(route.slug)
-      return current ? <ProductPage key={current.id} product={current} initialColor={route.filters.get('colour')} add={add} /> : <ProductNotFound />
-    })() : route.page === 'home' ? <Home fit={() => setPanel('fit')} /> : <Collection key={route.hash} page={route.page} routeFilters={route.filters} />}</main>
+      const current = findProduct(products, route.slug)
+      return current ? <ProductPage key={current.id} product={current} allProducts={products} initialColor={route.filters.get('colour')} add={add} /> : shopifyLoading ? <section className={`${shell} py-24 text-center`}><p className="font-display text-3xl">Loading this piece…</p></section> : <ProductNotFound />
+    })() : route.page === 'home' ? <Home fit={() => setPanel('fit')} products={products} /> : <Collection key={route.hash} page={route.page} routeFilters={route.filters} products={products} />}</main>
     <Footer />
     <dialog ref={dialog} aria-labelledby="dialog-heading" onClose={() => setPanel(null)} onClick={e => { if (e.target === e.currentTarget) setPanel(null) }} className="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-none w-full max-w-[510px] border-l border-line bg-paper text-ink backdrop:bg-[#111827]/55">
       {panel && <div className="flex h-full flex-col">
         <div className="flex min-h-[76px] shrink-0 items-center justify-between gap-3 border-b border-line px-5 sm:px-7"><h2 id="dialog-heading" tabIndex={-1} className="font-display text-4xl leading-none">{label[panel]}</h2><button onClick={() => setPanel(null)} className={iconButton} aria-label="Close dialog"><Icon name="close" /></button></div>
         <div ref={panelContent} className="min-h-0 flex-1 overflow-y-auto px-5 py-6 sm:px-7">
-          {panel === 'search' && <><label className="grid gap-2 text-sm font-semibold">Search the collection<input id="catalog-search" className={field} type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Try leggings, navy or running" /></label><p role="status" className="mt-5 mb-2 text-sm text-muted">{searchValue ? `${matches.length} ${matches.length === 1 ? 'result' : 'results'}` : 'Popular pieces'}</p><div>{(searchValue ? matches : products.slice(0, 4)).map(p => <a key={p.id} href={productHref(p)} onClick={() => setPanel(null)} className="flex w-full items-center gap-4 border-b border-line py-3 text-left hover:bg-[#eeeae3]"><Photo name={`p${p.id}`} alt="" className="size-15 object-cover" /><span className="flex-1 text-sm font-semibold">{p.name}</span><span className="text-sm">{money(p.price)}</span><Icon name="arrow" size={17} /></a>)}</div></>}
+          {panel === 'search' && <><label className="grid gap-2 text-sm font-semibold">Search the collection<input id="catalog-search" className={field} type="search" value={search} onChange={e => setSearch(e.target.value)} placeholder="Try leggings, navy or running" /></label><p role="status" className="mt-5 mb-2 text-sm text-muted">{searchValue ? `${matches.length} ${matches.length === 1 ? 'result' : 'results'}` : 'Popular pieces'}</p><div>{(searchValue ? matches : products.slice(0, 4)).map(p => <a key={p.id} href={productHref(p)} onClick={() => setPanel(null)} className="flex w-full items-center gap-4 border-b border-line py-3 text-left hover:bg-[#eeeae3]"><ProductImage product={p} alt="" className="size-15 object-cover" /><span className="flex-1 text-sm font-semibold">{p.name}</span><span className="text-sm">{money(p.price, p.currencyCode)}</span><Icon name="arrow" size={17} /></a>)}</div></>}
           {panel === 'account' && <><p className="font-display text-3xl">Welcome to ON7.</p><p className="mt-3 text-sm leading-relaxed text-muted">This storefront preview doesn’t create accounts or save order history. You can browse the entire collection and try the shopping bag without signing in.</p><a href={catalog()} onClick={() => setPanel(null)} className={`${dark} mt-6`}>Explore the collection <Icon name="arrow" size={17} /></a></>}
-          {panel === 'bag' && (bag.length === 0 ? <><p className="font-display text-3xl">Your bag is empty.</p><a href={catalog()} onClick={() => setPanel(null)} className={`${dark} mt-5`}>Shop the collection <Icon name="arrow" size={17} /></a></> : <>
-            <ul>{bag.map(item => <li key={bagKey(item)} className="flex gap-4 border-b border-line py-4"><Photo name={`p${item.product.id}`} alt="" className="h-25 w-20 shrink-0 object-cover" /><div className="flex-1"><div className="flex justify-between gap-2 text-sm font-semibold"><span>{item.product.name}</span><span>{money(item.product.price * item.qty)}</span></div><p className="mt-1 text-sm text-muted">{item.color} / {item.size}</p><div className="flex items-center gap-1"><button className={iconButton} aria-label={`Decrease quantity of ${item.product.name}`} onClick={() => setBag(old => old.map(i => bagKey(i) === bagKey(item) ? { ...i, qty: i.qty - 1 } : i).filter(i => i.qty > 0))}><Icon name="minus" size={17} /></button><span className="text-sm" aria-label="Quantity">{item.qty}</span><button className={iconButton} aria-label={`Increase quantity of ${item.product.name}`} onClick={() => setBag(old => old.map(i => bagKey(i) === bagKey(item) ? { ...i, qty: i.qty + 1 } : i))}><Icon name="plus" size={17} /></button><button className="ml-auto min-h-11 text-sm underline" onClick={() => setBag(old => old.filter(i => bagKey(i) !== bagKey(item)))}>Remove</button></div></div></li>)}</ul>
-            <div className="mt-6 flex justify-between font-semibold"><span>Subtotal</span><span>{money(bag.reduce((total, item) => total + item.qty * item.product.price, 0))}</span></div>
-            <p className="mt-4 text-sm leading-relaxed text-muted">This is a demo bag. It resets when you reload, and checkout is not available.</p><button className={`${outline} mt-5 w-full`} onClick={() => setPanel(null)}>Continue browsing</button>
-          </>)}
+          {panel === 'bag' && (shopifyConfigured ? (!shopifyCart || shopifyCart.lines.edges.length === 0 ? <><p className="font-display text-3xl">Your bag is empty.</p><a href={catalog()} onClick={() => setPanel(null)} className={`${dark} mt-5`}>Shop the collection <Icon name="arrow" size={17} /></a></> : <>
+            <ul>{shopifyCart.lines.edges.map(({ node: line }) => <li key={line.id} className="flex gap-4 border-b border-line py-4"><div className="h-25 w-20 shrink-0 overflow-hidden bg-[#dedbd6]">{line.merchandise.image?.url ? <img src={line.merchandise.image.url} alt={line.merchandise.image.altText || line.merchandise.product.title} className="h-full w-full object-cover" /> : <div className="grid h-full place-items-center font-semibold">ON7</div>}</div><div className="flex-1"><div className="flex justify-between gap-2 text-sm font-semibold"><span>{line.merchandise.product.title}</span><span>{money(Number(line.merchandise.price.amount) * line.quantity, line.merchandise.price.currencyCode)}</span></div><p className="mt-1 text-sm text-muted">{line.merchandise.selectedOptions.map(option => `${option.name}: ${option.value}`).join(' / ')}</p><div className="flex items-center gap-1"><button disabled={cartBusy} className={iconButton} aria-label={`Decrease quantity of ${line.merchandise.product.title}`} onClick={() => updateCartLine(line, -1)}><Icon name="minus" size={17} /></button><span className="text-sm" aria-label="Quantity">{line.quantity}</span><button disabled={cartBusy} className={iconButton} aria-label={`Increase quantity of ${line.merchandise.product.title}`} onClick={() => updateCartLine(line, 1)}><Icon name="plus" size={17} /></button><button disabled={cartBusy} className="ml-auto min-h-11 text-sm underline" onClick={() => updateCartLine(line, -line.quantity)}>Remove</button></div></div></li>)}</ul>
+            <div className="mt-6 flex justify-between font-semibold"><span>Subtotal</span><span>{money(Number(shopifyCart.cost.subtotalAmount.amount), shopifyCart.cost.subtotalAmount.currencyCode)}</span></div>
+            <p className="mt-3 text-xs leading-relaxed text-muted">Shipping and taxes are calculated at checkout.</p>
+            <a href={shopifyCart.checkoutUrl} className={`${dark} mt-5 w-full`} onClick={() => setPanel(null)}>Continue to checkout <Icon name="arrow" size={17} /></a>
+            <button className={`${outline} mt-2 w-full`} onClick={() => setPanel(null)}>Continue shopping</button>
+          </>) : (bag.length === 0 ? <><p className="font-display text-3xl">Your bag is empty.</p><a href={catalog()} onClick={() => setPanel(null)} className={`${dark} mt-5`}>Shop the collection <Icon name="arrow" size={17} /></a></> : <>
+            <ul>{bag.map(item => <li key={bagKey(item)} className="flex gap-4 border-b border-line py-4"><ProductImage product={item.product} alt="" className="h-25 w-20 shrink-0 object-cover" /><div className="flex-1"><div className="flex justify-between gap-2 text-sm font-semibold"><span>{item.product.name}</span><span>{money(item.product.price * item.qty, item.product.currencyCode)}</span></div><p className="mt-1 text-sm text-muted">{item.color} / {item.size}</p><div className="flex items-center gap-1"><button className={iconButton} aria-label={`Decrease quantity of ${item.product.name}`} onClick={() => setBag(old => old.map(i => bagKey(i) === bagKey(item) ? { ...i, qty: i.qty - 1 } : i).filter(i => i.qty > 0))}><Icon name="minus" size={17} /></button><span className="text-sm" aria-label="Quantity">{item.qty}</span><button className={iconButton} aria-label={`Increase quantity of ${item.product.name}`} onClick={() => setBag(old => old.map(i => bagKey(i) === bagKey(item) ? { ...i, qty: i.qty + 1 } : i))}><Icon name="plus" size={17} /></button><button className="ml-auto min-h-11 text-sm underline" onClick={() => setBag(old => old.filter(i => bagKey(i) !== bagKey(item)))}>Remove</button></div></div></li>)}</ul>
+            <div className="mt-6 flex justify-between font-semibold"><span>Subtotal</span><span>{money(bag.reduce((total, item) => total + item.qty * item.product.price, 0), bag[0]?.product.currencyCode)}</span></div>
+            <p className="mt-4 text-sm leading-relaxed text-muted">Preview bag only. Configure Shopify to enable checkout.</p><button className={`${outline} mt-5 w-full`} onClick={() => setPanel(null)}>Continue browsing</button>
+          </>))}
           {panel === 'fit' && <><p className="mb-5 text-base text-muted">Start with how you want your clothes to feel.</p><fieldset className="grid gap-2"><legend className="sr-only">Preferred feel</legend>{feels.map(({ name, note }) => <label key={name} className={`flex min-h-15 items-center gap-3 border px-3 py-2.5 ${fit === name ? 'border-ink bg-[#eeeae3]' : 'border-line'}`}><input className="size-5 shrink-0 accent-ink" type="radio" name="fit" checked={fit === name} onChange={() => setFit(name)} /><span><strong className="block text-sm">{name}</strong><span className="text-sm text-muted">{note}</span></span></label>)}</fieldset><a href={catalog('shop', 'feel', fit)} onClick={() => setPanel(null)} className={`${dark} mt-6 w-full`}>Show matching pieces <Icon name="arrow" size={17} /></a></>}
           {panel === 'menu' && <nav aria-label="Mobile navigation">{navigation.map(([name, href]) => <a key={name} href={href} onClick={() => setPanel(null)} className="flex min-h-15 items-center justify-between border-b border-line font-display text-3xl">{name}<Icon name="arrow" size={18} /></a>)}</nav>}
           {panel === 'activities' && <><div className="grid grid-cols-2 gap-3">{activities.map(({ name }) => <a key={name} href={catalog('shop', 'activity', name)} onClick={() => setPanel(null)} className="group relative isolate flex min-h-28 items-end overflow-hidden bg-[#414042] p-3 text-white"><Photo name={name.toLowerCase()} alt="" className="absolute inset-0 -z-20 h-full w-full object-cover transition group-hover:scale-105" /><div className="absolute inset-0 -z-10 bg-gradient-to-t from-black/85 to-transparent" /><span className="font-display text-3xl">{name}</span></a>)}</div><a href="#/activity" onClick={() => setPanel(null)} className="mt-3 inline-flex min-h-11 items-center gap-2 text-sm font-semibold underline">See the activity edit <Icon name="arrow" size={17} /></a></>}
