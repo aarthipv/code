@@ -112,10 +112,14 @@ async function storefrontRequest<T>(query: string, variables?: Record<string, un
   return payload.data
 }
 
+type PageInfo = { hasNextPage: boolean; endCursor: string | null }
+
+/** Fetches every published product, 100 per page, following the Storefront API cursor. */
 export async function fetchShopifyProducts(): Promise<ShopifyProduct[]> {
   const query = `
-    query ON7Products {
-      products(first: 100) {
+    query ON7Products($after: String) {
+      products(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
         edges {
           node {
             id
@@ -126,7 +130,7 @@ export async function fetchShopifyProducts(): Promise<ShopifyProduct[]> {
             tags
             availableForSale
             featuredImage { url altText }
-            images(first: 10) { edges { node { url altText } } }
+            images(first: 20) { edges { node { url altText } } }
             priceRange { minVariantPrice { amount currencyCode } }
             options { name values }
             variants(first: 100) {
@@ -146,8 +150,98 @@ export async function fetchShopifyProducts(): Promise<ShopifyProduct[]> {
       }
     }
   `
-  const data = await storefrontRequest<{ products: { edges: { node: ShopifyProduct }[] } }>(query)
-  return data.products.edges.map(edge => edge.node)
+  const products: ShopifyProduct[] = []
+  let after: string | null = null
+  do {
+    const data: { products: { pageInfo: PageInfo; edges: { node: ShopifyProduct }[] } } = await storefrontRequest(query, { after })
+    products.push(...data.products.edges.map(edge => edge.node))
+    after = data.products.pageInfo.hasNextPage ? data.products.pageInfo.endCursor : null
+  } while (after)
+  return products
+}
+
+/**
+ * Shopify's standard category metafields (Products → Category → Category metafields in the admin).
+ * Both are list.metaobject_reference fields whose entries carry a `label`; colour entries also carry `color` (hex values).
+ */
+export const TARGET_GENDER = { namespace: 'shopify', key: 'target-gender' } as const
+export const COLOR_PATTERN = { namespace: 'shopify', key: 'color-pattern' } as const
+
+export type ShopifyProductAttributes = {
+  /** Target gender labels, e.g. ["Female"], ["Male"], ["Unisex"]. Empty when the metafield is not set. */
+  targetGenders: string[]
+  /** Colour labels mapped to a swatch colour, from the Color category metafield. */
+  colorSwatches: Record<string, string>
+}
+
+type MetaobjectNode = { handle?: string; label?: { value: string | null } | null; color?: { value: string | null } | null }
+type AttributeMetafield = { namespace: string; key: string; references: { nodes: MetaobjectNode[] } | null } | null
+
+const firstHex = (value: string | null | undefined) => {
+  if (!value) return undefined
+  // A list.color field comes back as a JSON array string; a single colour as a plain hex string.
+  try {
+    const parsed: unknown = JSON.parse(value)
+    if (Array.isArray(parsed) && typeof parsed[0] === 'string') return parsed[0]
+  } catch { /* plain value */ }
+  return /^#[0-9a-f]{3,8}$/i.test(value) ? value : undefined
+}
+
+/**
+ * Reads the Target gender and Color category metafields for every product, keyed by product ID.
+ * This is a separate request so that a store whose Storefront token lacks metaobject access, or whose
+ * category metafields are not exposed to the Storefront API, still loads its catalogue from tags.
+ */
+export async function fetchShopifyProductAttributes(): Promise<Map<string, ShopifyProductAttributes>> {
+  const query = `
+    query ON7ProductAttributes($after: String) {
+      products(first: 100, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes {
+          id
+          metafields(identifiers: [
+            { namespace: "${TARGET_GENDER.namespace}", key: "${TARGET_GENDER.key}" },
+            { namespace: "${COLOR_PATTERN.namespace}", key: "${COLOR_PATTERN.key}" }
+          ]) {
+            namespace
+            key
+            references(first: 20) {
+              nodes {
+                ... on Metaobject {
+                  handle
+                  label: field(key: "label") { value }
+                  color: field(key: "color") { value }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  `
+  const result = new Map<string, ShopifyProductAttributes>()
+  let after: string | null = null
+  do {
+    const data: { products: { pageInfo: PageInfo; nodes: { id: string; metafields: AttributeMetafield[] }[] } } = await storefrontRequest(query, { after })
+    for (const product of data.products.nodes) {
+      const attributes: ShopifyProductAttributes = { targetGenders: [], colorSwatches: {} }
+      for (const metafield of product.metafields) {
+        const entries = metafield?.references?.nodes || []
+        if (metafield?.key === TARGET_GENDER.key) {
+          attributes.targetGenders = entries.map(entry => entry.label?.value || entry.handle || '').filter(Boolean)
+        } else if (metafield?.key === COLOR_PATTERN.key) {
+          for (const entry of entries) {
+            const label = entry.label?.value
+            const hex = firstHex(entry.color?.value)
+            if (label && hex) attributes.colorSwatches[label] = hex
+          }
+        }
+      }
+      result.set(product.id, attributes)
+    }
+    after = data.products.pageInfo.hasNextPage ? data.products.pageInfo.endCursor : null
+  } while (after)
+  return result
 }
 
 export async function fetchShopifyCart(cartId: string): Promise<ShopifyCart | null> {

@@ -21,7 +21,7 @@ The storefront reads the title, description, product type, tags, price, images, 
 
 For ON7-specific merchandising, use these optional product tags (case-insensitive):
 
-- `men` or `women` — collection assignment. If neither is present, the mapper infers from the title and otherwise defaults to women's.
+- **Collection (Men / Women).** The storefront reads Shopify's **Target gender** category metafield first (`shopify.target-gender`: Female, Male or Unisex). Set it in the admin under the product's **Category → Category metafields** (the product needs an apparel category such as *Apparel & Accessories > Clothing > Activewear*). If it isn't set, the tags `women` / `men` / `unisex` (or `gender:women` / `gender:men`) are used, then the words "women" / "men" in the title or product type. Unisex products appear in both collections. A product with none of these is **not** placed in Women: it appears only in Shop All, and the browser console warns about it during development.
 - `category:Leggings` — optional category override. Otherwise the Shopify Product type or product title is used to infer the category.
 - `activity:yoga`, `activity:running`, `activity:training`, `activity:lounge`, `activity:travel` — activity filters. If none are present, the product defaults to Training.
 - `feel:compressive`, `feel:relaxed`, `feel:breathable`, `feel:lightweight` — feel filter. If none is present, the product defaults to Breathable.
@@ -32,6 +32,16 @@ Example tags for the Form High-Rise Legging:
 `women`, `category:Leggings`, `activity:yoga`, `activity:training`, `feel:compressive`, `bestseller`
 
 Set the store's currency to INR and enter actual retail prices in Shopify. The storefront formats prices using the currency returned by Shopify.
+
+## Colours and images
+
+- Swatch colours come from Shopify's **Color** category metafield (`shopify.color-pattern`) when its entries have a colour set. Otherwise the storefront maps the variant's colour name (Navy, Burgundy, Grey, White, Stone, Ivory, Heather Grey and about 100 others) to a swatch. An unrecognised name shows a neutral swatch with its first letter.
+- Assign an image to each variant (Products → variant → image). The product card and product page show the selected colour's variant images first, followed by product images that aren't assigned to another colour.
+- Colours and sizes that are out of stock are marked and can't be added to the bag.
+
+The category metafields are read in a separate request. If the Storefront token can't read them (it needs the `unauthenticated_read_metaobjects` scope, and the metafields must be visible to the Storefront API), the catalogue still loads and falls back to tags and colour names.
+
+Products are loaded 100 per page until the whole catalogue is fetched.
 
 ## What is connected
 
