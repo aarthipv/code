@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, ReactNode } from 'react'
-import { addShopifyCartLine, createShopifyCart, fetchShopifyCart, fetchShopifyProducts, removeShopifyCartLine, shopifyConfigured, updateShopifyCartLine } from './shopify'
-import type { ShopifyCart, ShopifyCartLine, ShopifyProduct } from './shopify'
+import { addShopifyCartLine, createShopifyCart, fetchShopifyCart, fetchShopifyProductAttributes, fetchShopifyProducts, removeShopifyCartLine, shopifyConfigured, updateShopifyCartLine } from './shopify'
+import type { ShopifyCart, ShopifyCartLine, ShopifyProduct, ShopifyProductAttributes } from './shopify'
 
 const assets = '/on7/'
 const activities = [
@@ -17,7 +17,35 @@ const feels = [
   { name: 'Breathable', note: 'Airy knits for heat and high output.', tone: 'bg-[#e3e4dd]' },
   { name: 'Lightweight', note: 'Barely-there layers for every day.', tone: 'bg-[#e8e5e3]' },
 ]
-const colors: Record<string, string> = { 'Midnight Navy': '#001a4b', Charcoal: '#404044', Sand: '#b7a58d', Ivory: '#eee8da', Olive: '#666953', Umber: '#795e50', Black: '#202020' }
+// Swatch colours by colour name (lower case). Shopify's Color category metafield, when set, takes precedence.
+const colorHex: Record<string, string> = {
+  'midnight navy': '#001a4b', navy: '#1f2a44', 'navy blue': '#1f2a44', 'dark navy': '#141c33', midnight: '#191970',
+  black: '#202020', 'jet black': '#111111', onyx: '#2a2a2c', white: '#ffffff', 'off white': '#f4f1ea', 'off-white': '#f4f1ea', cream: '#f2ead8', ivory: '#eee8da', ecru: '#e6dcc6', bone: '#e3dccd',
+  grey: '#8e8e8e', gray: '#8e8e8e', 'light grey': '#c4c4c4', 'light gray': '#c4c4c4', 'heather grey': '#a5a5a5', 'heather gray': '#a5a5a5', 'dark grey': '#555555', 'dark gray': '#555555', charcoal: '#404044', graphite: '#3b3d40', slate: '#5a6470', silver: '#c0c0c0', ash: '#b2b0ab',
+  stone: '#b8ab98', sand: '#b7a58d', beige: '#d8c8ab', taupe: '#8b7d6b', khaki: '#b3a37a', camel: '#b98d5b', tan: '#c19a6b', oat: '#d9ccb4', oatmeal: '#d9ccb4', latte: '#b59a80', mocha: '#7b5e4f', umber: '#795e50', brown: '#6b4a37', chocolate: '#4b3125', espresso: '#3b2a22', cocoa: '#5c4033', rust: '#a4502f', terracotta: '#b5603f', clay: '#b0735a',
+  burgundy: '#6d1f2f', maroon: '#6a1b26', wine: '#5e1a2a', plum: '#5a2d4a', berry: '#8a2d52', red: '#b3282d', cherry: '#9b1b30', coral: '#e8735f', pink: '#e7a6b5', blush: '#e8c4bd', rose: '#d18e95', 'dusty rose': '#c08b8b', mauve: '#a77f8b', lilac: '#bfa6cc', lavender: '#b9a9d6', purple: '#5f3b7a', violet: '#6a4c93',
+  blue: '#2f5fa7', 'royal blue': '#2a4ea0', cobalt: '#1f4fa0', 'sky blue': '#87b4d9', 'light blue': '#a9c6e2', 'powder blue': '#b6cde0', 'steel blue': '#4a6f8a', denim: '#3d5a80', indigo: '#2e2f6b', teal: '#1f6f73', turquoise: '#3fb1b0', aqua: '#6fc8c8',
+  green: '#3e6b48', olive: '#666953', sage: '#9caf88', 'forest green': '#2f4a35', forest: '#2f4a35', 'hunter green': '#2c4a3a', emerald: '#1f7a55', mint: '#b4dcc4', moss: '#6b7a45', army: '#4b5320', 'army green': '#4b5320', 'khaki green': '#6b6a45',
+  yellow: '#e6c341', mustard: '#c99a2e', gold: '#c5a14a', orange: '#e07a2e', peach: '#f0b89a', apricot: '#f2b48c', lemon: '#f1e27a',
+}
+const normalizeColor = (name: string) => name.trim().toLowerCase().replace(/\s+/g, ' ')
+const NEUTRAL_SWATCH = '#b7b2a8'
+/** Returns the swatch colour for a colour name, or undefined when it cannot be resolved. */
+function swatchColor(name: string, overrides?: Record<string, string>): string | undefined {
+  if (overrides?.[name]) return overrides[name]
+  const key = normalizeColor(name)
+  if (colorHex[key]) return colorHex[key]
+  // "Heather Navy", "Washed Black", "Navy/White": use the first word that names a known colour.
+  const words = key.split(/[\s/&,-]+/)
+  for (let size = 2; size >= 1; size--) {
+    for (let i = 0; i + size <= words.length; i++) {
+      const hit = colorHex[words.slice(i, i + size).join(' ')]
+      if (hit) return hit
+    }
+  }
+  if (typeof CSS !== 'undefined' && CSS.supports?.('color', key.replace(/\s/g, ''))) return key.replace(/\s/g, '')
+  return undefined
+}
 const sizes = ['XS', 'S', 'M', 'L', 'XL']
 const collections = {
   men: { heading: 'Men’s Collection', line: 'Purpose-built layers for the way you move.', categories: ['T-shirts', 'Tank Tops', 'Shorts', 'Joggers', 'Leggings', 'Jackets'] },
@@ -26,8 +54,9 @@ const collections = {
 }
 type Page = 'home' | keyof typeof collections
 type ProductVariant = { id: string; color: string; size: string; available: boolean; price: number; currencyCode: string; imageUrl?: string }
-type Product = { id: number; shopifyProductId?: string; handle?: string; name: string; group: 'men' | 'women'; category: string; price: number; currencyCode: string; colors: string[]; sizes: string[]; activity: string[]; feel: string; edit: 'Bestsellers' | 'New Arrivals'; description: string; images: string[]; variants: ProductVariant[]; hasColorOption: boolean; hasSizeOption: boolean }
-type DemoProduct = Omit<Product, 'currencyCode' | 'images' | 'variants' | 'hasColorOption' | 'hasSizeOption'>
+type Group = 'men' | 'women' | 'unisex' | 'unassigned'
+type Product = { id: number; shopifyProductId?: string; handle?: string; name: string; group: Group; category: string; price: number; currencyCode: string; colors: string[]; sizes: string[]; activity: string[]; feel: string; edit: 'Bestsellers' | 'New Arrivals'; description: string; images: string[]; variants: ProductVariant[]; hasColorOption: boolean; hasSizeOption: boolean; swatches?: Record<string, string> }
+type DemoProduct = Omit<Product, 'currencyCode' | 'images' | 'variants' | 'hasColorOption' | 'hasSizeOption' | 'swatches'>
 const demoProducts: DemoProduct[] = [
   { id: 1, name: 'Form High-Rise Legging', group: 'women', category: 'Leggings', price: 108, colors: ['Midnight Navy', 'Black', 'Umber'], sizes: sizes.slice(0, 4), activity: ['Yoga', 'Training'], feel: 'Compressive', edit: 'Bestsellers', description: 'A smooth high rise and four-way stretch that stays close without restricting your stride.' },
   { id: 2, name: 'Motion Training Tee', group: 'men', category: 'T-shirts', price: 64, colors: ['Midnight Navy', 'Charcoal', 'Ivory'], sizes: sizes.slice(1), activity: ['Running', 'Training'], feel: 'Breathable', edit: 'Bestsellers', description: 'A breathable everyday training tee with a clean neckline and a close, easy fit.' },
@@ -75,11 +104,38 @@ const sizeGuide = {
 } as const
 const slugify = (value: string) => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 const productPath = (product: Product) => `#/products/${product.handle || slugify(product.name)}`
-const productHref = (product: Product, color?: string) => `${productPath(product)}${color && color !== product.colors[0] ? `?${new URLSearchParams({ colour: color })}` : ''}`
+const productHref = (product: Product, color?: string) => `${productPath(product)}${color && color !== defaultColor(product) ? `?${new URLSearchParams({ colour: color })}` : ''}`
 const findProduct = (allProducts: Product[], slug: string) => allProducts.find(p => (p.handle || slugify(p.name)) === slug || slugify(p.name) === slug)
 const catalog = (page: keyof typeof collections = 'shop', key = '', value = '') => `#/${page}${key ? `?${new URLSearchParams({ [key]: value })}` : ''}`
 
-function mapShopifyProduct(source: ShopifyProduct, index: number): Product {
+const inCollection = (product: Product, page: keyof typeof collections) => page === 'shop' || product.group === page || product.group === 'unisex'
+const homeCollection = (product: Product) => product.group === 'men' || product.group === 'women' ? product.group : 'shop'
+
+/**
+ * Decides which collection a product belongs to, in this order:
+ * 1. Shopify's Target gender category metafield (Female / Male / Unisex).
+ * 2. Tags: women, womens, gender:women, men, mens, gender:men, unisex.
+ * 3. The words women/men in the title or product type.
+ * A product with none of these is left unassigned: it shows in Shop All only, never silently in Women.
+ */
+function resolveGroup(source: ShopifyProduct, targetGenders: string[]): Group {
+  const fromWords = (words: string[]) => {
+    const women = words.some(w => /^(women|womens|women's|woman|female|ladies|gender:women|gender:female)$/.test(w))
+    const men = words.some(w => /^(men|mens|men's|man|male|gender:men|gender:male)$/.test(w))
+    const unisex = words.some(w => /^(unisex|gender:unisex|all genders)$/.test(w))
+    return unisex || (women && men) ? 'unisex' : women ? 'women' : men ? 'men' : null
+  }
+  const fromMetafield = fromWords(targetGenders.map(normalizeColor))
+  if (fromMetafield) return fromMetafield
+  const fromTags = fromWords(source.tags.map(tag => tag.trim().toLowerCase()))
+  if (fromTags) return fromTags
+  const text = `${source.title} ${source.productType}`.toLowerCase()
+  const women = /\bwom[ae]n'?s?\b/.test(text)
+  const men = /\bm[ae]n'?s?\b/.test(text)
+  return women && men ? 'unisex' : women ? 'women' : men ? 'men' : 'unassigned'
+}
+
+function mapShopifyProduct(source: ShopifyProduct, index: number, attributes?: ShopifyProductAttributes): Product {
   const tags = source.tags.map(tag => tag.trim().toLowerCase())
   const allText = `${source.title} ${source.productType} ${tags.join(' ')}`.toLowerCase()
   const option = (pattern: RegExp) => source.options.find(item => pattern.test(item.name))
@@ -90,9 +146,8 @@ function mapShopifyProduct(source: ShopifyProduct, index: number): Product {
     return known.find(value => allText.includes(value.toLowerCase())) || source.productType || 'Apparel'
   }
   const categoryTag = source.tags.find(tag => tag.toLowerCase().startsWith('category:'))
-  const isWomen = tags.some(tag => tag === 'women' || tag === 'gender:women') || /\bwomen\b|\bwomens\b/.test(allText)
-  const isMen = tags.some(tag => tag === 'men' || tag === 'gender:men') || /\bmen\b|\bmens\b/.test(allText)
-  const group = isWomen ? 'women' : isMen ? 'men' : 'women'
+  const group = resolveGroup(source, attributes?.targetGenders || [])
+  if (group === 'unassigned' && import.meta.env.DEV) console.warn(`[ON7] "${source.title}" has no Target gender metafield or men/women tag, so it only appears in Shop All.`)
   const activity = activities.map(item => item.name).filter(name => tags.includes(`activity:${name.toLowerCase()}`) || tags.includes(`activity_${name.toLowerCase()}`))
   const feel = (['Compressive', 'Relaxed', 'Breathable', 'Lightweight'] as const).find(name => tags.includes(`feel:${name.toLowerCase()}`) || tags.includes(`feel_${name.toLowerCase()}`)) || 'Breathable'
   const colorsForProduct = colorOption?.values.length ? colorOption.values : ['Standard']
@@ -123,6 +178,7 @@ function mapShopifyProduct(source: ShopifyProduct, index: number): Product {
     variants,
     hasColorOption: Boolean(colorOption),
     hasSizeOption: Boolean(sizeOption),
+    swatches: attributes?.colorSwatches,
   }
 }
 function getRoute() {
@@ -164,9 +220,27 @@ function Photo({ name, alt, className = '', eager = false }: { name: string; alt
   return failed ? <div role="img" aria-label={alt || 'ON7 editorial'} className={`${className} grid place-items-center bg-[#c9c2b6] text-ink`}><span className="text-2xl font-semibold tracking-[-.11em]">ON7</span></div> :
     <img className={className} src={`${assets}${name}.webp`} alt={alt} loading={eager ? 'eager' : 'lazy'} onError={() => setFailed(true)} />
 }
-function ProductImage({ product, alt, className = '', eager = false }: { product: Product; alt: string; className?: string; eager?: boolean }) {
+const imageKey = (url: string) => url.split('?')[0]
+/** Images for one colour: that colour's variant images first, then product images no other colour claims. */
+function imagesForColor(product: Product, color?: string): string[] {
+  const variantImages = (match: (v: ProductVariant) => boolean) => [...new Set(product.variants.filter(match).map(v => v.imageUrl).filter((url): url is string => Boolean(url)))]
+  if (!color || !product.hasColorOption) return product.images
+  const own = variantImages(v => v.color === color)
+  const claimedByOthers = new Set(variantImages(v => v.color !== color).map(imageKey))
+  const ownKeys = new Set(own.map(imageKey))
+  const shared = product.images.filter(url => !ownKeys.has(imageKey(url)) && !claimedByOthers.has(imageKey(url)))
+  return own.length ? [...own, ...shared] : product.images
+}
+const hasImagesForColor = (product: Product, color: string) => product.variants.some(v => v.color === color && v.imageUrl)
+const colorAvailable = (product: Product, color: string) => product.variants.length === 0 || product.variants.some(v => v.available && v.color === color)
+
+function ProductImage({ product, color, alt, className = '', eager = false }: { product: Product; color?: string; alt: string; className?: string; eager?: boolean }) {
+  const src = imagesForColor(product, color)[0]
+  // Keyed by src so a failed image for one colour does not hide the next colour's image.
+  return <ProductImageInner key={src || 'none'} product={product} src={src} alt={alt} className={className} eager={eager} />
+}
+function ProductImageInner({ product, src, alt, className, eager }: { product: Product; src?: string; alt: string; className: string; eager: boolean }) {
   const [failed, setFailed] = useState(false)
-  const src = product.images[0]
   if (src && !failed) return <img src={src} alt={alt} className={className} loading={eager ? 'eager' : 'lazy'} onError={() => setFailed(true)} />
   if (product.shopifyProductId) return <div role="img" aria-label={alt || 'ON7 product image unavailable'} className={`${className} grid place-items-center bg-[#dedbd6] text-ink`}><span className="text-xl font-semibold tracking-[-.11em]">ON7</span></div>
   return <Photo name={`p${product.id}`} alt={alt} className={className} eager={eager} />
@@ -175,26 +249,33 @@ function Wordmark({ className = '' }: { className?: string }) {
   return <a href="#/" aria-label="ON7 home" className={`inline-flex min-h-11 items-center font-bold leading-none tracking-[-.115em] ${className}`}>ON7</a>
 }
 function Swatches({ product, value, setValue }: { product: Product; value: string; setValue: (v: string) => void }) {
-  return <div className="flex flex-wrap" aria-label="Colours">{product.colors.map(color => (
-    <button key={color} type="button" title={color} aria-label={color} aria-pressed={color === value} onClick={() => setValue(color)} className="grid size-11 place-items-center">
-      <span className={`size-[18px] rounded-full border border-black/25 ${color === value ? 'ring-1 ring-ink ring-offset-[3px]' : ''}`} style={{ background: colors[color] || '#b7b2a8' }} />
+  return <div className="flex flex-wrap" role="group" aria-label="Colours">{product.colors.map(color => {
+    const hex = swatchColor(color, product.swatches)
+    const soldOut = !colorAvailable(product, color)
+    const label = soldOut ? `${color}, sold out` : color
+    return <button key={color} type="button" title={label} aria-label={label} aria-pressed={color === value} onClick={() => setValue(color)} className="grid size-11 place-items-center">
+      <span className={`relative grid size-[18px] place-items-center overflow-hidden rounded-full border border-black/25 ${color === value ? 'ring-1 ring-ink ring-offset-[3px]' : ''} ${soldOut ? 'opacity-45' : ''}`} style={{ background: hex || NEUTRAL_SWATCH }}>
+        {!hex && <span aria-hidden="true" className="text-[9px] font-semibold leading-none text-ink">{color.slice(0, 1).toUpperCase()}</span>}
+        {soldOut && <span aria-hidden="true" className="absolute h-px w-[26px] rotate-45 bg-ink" />}
+      </span>
     </button>
-  ))}</div>
+  })}</div>
 }
+const defaultColor = (product: Product) => product.colors.find(c => colorAvailable(product, c)) || product.colors[0]
 function ProductCard({ product }: { product: Product }) {
-  const [color, setColor] = useState(product.colors[0])
+  const [color, setColor] = useState(() => defaultColor(product))
   const href = productHref(product, color)
   return <article>
     <a href={href} className="group relative block aspect-[.84] w-full overflow-hidden bg-[#dedbd6]" aria-label={`View ${product.name}`}>
-      <ProductImage product={product} alt={product.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.035]" />
+      <ProductImage product={product} color={color} alt={product.hasColorOption ? `${product.name} in ${color}` : product.name} className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.035]" />
       <span className="absolute top-3 left-3 bg-paper px-2.5 py-1.5 text-xs font-semibold">{product.edit === 'Bestsellers' ? 'Bestseller' : 'New'}</span>
       <span className="absolute right-3 bottom-3 grid size-11 place-items-center bg-paper text-ink"><Icon name="arrow" size={18} /></span>
     </a>
     <div className="mt-3 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1 text-sm">
       <a href={href} className="min-h-11 py-2 font-semibold hover:underline">{product.name}</a><span>{money(product.price, product.currencyCode)}</span>
     </div>
-    <p className="text-sm text-muted">{color}</p>
-    <div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>
+    {product.hasColorOption && <><p className="text-sm text-muted">{color}{colorAvailable(product, color) ? '' : ' · Sold out'}</p>
+    <div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div></>}
   </article>
 }
 
@@ -276,7 +357,7 @@ function Collection({ page, routeFilters, products }: { page: keyof typeof colle
     return next
   })
   const listed = products.filter(p =>
-    (page === 'shop' || p.group === page) &&
+    inCollection(p, page) &&
     (!filter.category || p.category === filter.category) &&
     (!filter.edit || p.edit === filter.edit) &&
     (!filter.size || p.sizes.includes(filter.size)) &&
@@ -286,7 +367,7 @@ function Collection({ page, routeFilters, products }: { page: keyof typeof colle
     (!filter.price || (filter.price === 'Under ₹5,000' ? p.price < 5000 : p.price >= 5000)),
   ).sort((a, b) => sort === 'Price: low to high' ? a.price - b.price : sort === 'Price: high to low' ? b.price - a.price : sort === 'Newest' ? Number(b.edit === 'New Arrivals') - Number(a.edit === 'New Arrivals') || b.id - a.id : a.id - b.id)
   const filterFields: [string, string, string[]][] = [
-    ['size', 'Size', sizes], ['colour', 'Colour', Object.keys(colors)], ['price', 'Price', ['Under ₹5,000', '₹5,000 and above']], ['activity', 'Activity', activities.map(a => a.name)], ['feel', 'Feel', feels.map(f => f.name)],
+    ['size', 'Size', sizes], ['colour', 'Colour', [...new Set(products.filter(p => inCollection(p, page)).flatMap(p => p.hasColorOption ? p.colors : []))].sort()], ['price', 'Price', ['Under ₹5,000', '₹5,000 and above']], ['activity', 'Activity', activities.map(a => a.name)], ['feel', 'Feel', feels.map(f => f.name)],
   ]
   return <>
     <section className={`relative isolate flex min-h-[330px] items-center overflow-hidden sm:min-h-[410px] ${page === 'shop' ? 'bg-ink' : 'bg-[#32383c]'} text-white`}>
@@ -313,26 +394,29 @@ function Stars({ rating, size = 'text-sm' }: { rating: number; size?: string }) 
 }
 
 function ProductPage({ product, allProducts, initialColor, add }: { product: Product; allProducts: Product[]; initialColor: string | null; add: (product: Product, color: string, size: string) => void }) {
-  const [color, setColorState] = useState(initialColor && product.colors.includes(initialColor) ? initialColor : product.colors[0])
+  const [color, setColorState] = useState(initialColor && product.colors.includes(initialColor) ? initialColor : defaultColor(product))
   const [size, setSize] = useState('')
   const [image, setImage] = useState(0)
   const [guideOpen, setGuideOpen] = useState(false)
   const guide = useRef<HTMLDetailsElement>(null)
-  const collection = collections[product.group]
+  const home = homeCollection(product)
+  const collection = collections[home]
   const { fabric, details } = fabrics[product.feel]
   const reviews = reviewsByFeel[product.feel]
   const average = reviews.reduce((total, r) => total + r.rating, 0) / reviews.length
-  const chart = sizeGuide[product.group]
+  const chart = sizeGuide[product.group === 'women' ? 'women' : 'men']
   const selectedVariant = product.variants.find(v => v.available && (!product.hasColorOption || v.color === color) && (!product.hasSizeOption || v.size === size))
   const displayPrice = selectedVariant?.price ?? product.price
   const displayCurrency = selectedVariant?.currencyCode ?? product.currencyCode
   const sizeIsAvailable = (candidate: string) => product.variants.length === 0 || product.variants.some(v => v.available && (!product.hasColorOption || v.color === color) && (!product.hasSizeOption || v.size === candidate))
-  const gallery = product.images.length ? product.images.map((url, index) => ({ url, name: `product-${index}`, alt: `${product.name} image ${index + 1}` })) : product.shopifyProductId ? [{ name: 'shopify-placeholder', alt: `${product.name} product image`, url: '' }] : [
+  const colorImages = imagesForColor(product, color)
+  const gallery = colorImages.length ? colorImages.map((url, index) => ({ url, name: `product-${index}`, alt: product.hasColorOption ? `${product.name} in ${color}, image ${index + 1}` : `${product.name} image ${index + 1}` })) : product.shopifyProductId ? [{ name: 'shopify-placeholder', alt: `${product.name} product image`, url: '' }] : [
     { name: `p${product.id}`, alt: `${product.name} in ${product.colors[0]}`, url: '' },
     { name: 'fabric', alt: 'Close-up of ON7 performance knit', url: '' },
     { name: product.activity[0].toLowerCase(), alt: `ON7 ${product.activity[0].toLowerCase()} editorial`, url: '' },
-    { name: product.group, alt: `ON7 ${product.group}’s editorial`, url: '' },
+    ...(home === 'shop' ? [] : [{ name: home, alt: `ON7 ${home}’s editorial`, url: '' }]),
   ]
+  const shown = gallery[Math.min(image, gallery.length - 1)]
   const related = allProducts
     .filter(p => p.id !== product.id)
     .map(p => ({ p, score: (p.group === product.group ? 2 : 0) + (p.category === product.category ? 2 : 0) + (p.feel === product.feel ? 1 : 0) + p.activity.filter(a => product.activity.includes(a)).length }))
@@ -342,6 +426,9 @@ function ProductPage({ product, allProducts, initialColor, add }: { product: Pro
   // Keep the selected colour in the URL so the page can be shared or bookmarked as-is, without adding history entries.
   const setColor = (next: string) => {
     setColorState(next)
+    setImage(0)
+    // Keep the chosen size only if it is still in stock in the new colour.
+    if (size && !product.variants.some(v => v.available && v.color === next && (!product.hasSizeOption || v.size === size))) setSize('')
     history.replaceState(null, '', productHref(product, next))
   }
   const openGuide = () => {
@@ -352,19 +439,19 @@ function ProductPage({ product, allProducts, initialColor, add }: { product: Pro
     <section className={`${shell} pt-4 pb-14 sm:pb-20`}>
       <nav aria-label="Breadcrumb" className="mb-4 flex flex-wrap items-center gap-x-2 text-sm text-muted">
         <a href="#/" className="inline-flex min-h-11 items-center hover:underline">Home</a><span aria-hidden="true">/</span>
-        <a href={catalog(product.group)} className="inline-flex min-h-11 items-center hover:underline">{collection.heading}</a><span aria-hidden="true">/</span>
-        <a href={catalog(product.group, 'category', product.category)} className="inline-flex min-h-11 items-center hover:underline">{product.category}</a><span aria-hidden="true">/</span>
+        <a href={catalog(home)} className="inline-flex min-h-11 items-center hover:underline">{collection.heading}</a><span aria-hidden="true">/</span>
+        <a href={catalog(home, 'category', product.category)} className="inline-flex min-h-11 items-center hover:underline">{product.category}</a><span aria-hidden="true">/</span>
         <span aria-current="page" className="text-ink">{product.name}</span>
       </nav>
       <div className="grid grid-cols-[minmax(0,1fr)] gap-8 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] lg:gap-14">
         <div className="flex min-w-0 flex-col-reverse gap-3 sm:flex-row">
           <div className="flex gap-2 overflow-x-auto sm:w-20 sm:flex-col sm:overflow-visible" aria-label="Product images">
-            {gallery.map((img, i) => <button key={img.name} type="button" onClick={() => setImage(i)} aria-label={`Show image ${i + 1}: ${img.alt}`} aria-pressed={image === i} className={`aspect-[.84] w-16 shrink-0 overflow-hidden border sm:w-full ${image === i ? 'border-ink' : 'border-transparent opacity-75 hover:opacity-100'}`}>
+            {gallery.map((img, i) => <button key={`${img.name}-${img.url}`} type="button" onClick={() => setImage(i)} aria-label={`Show image ${i + 1}: ${img.alt}`} aria-pressed={image === i} className={`aspect-[.84] w-16 shrink-0 overflow-hidden border sm:w-full ${image === i ? 'border-ink' : 'border-transparent opacity-75 hover:opacity-100'}`}>
               {img.url ? <img src={img.url} alt="" className="h-full w-full object-cover" /> : product.shopifyProductId ? <span className="grid h-full place-items-center bg-[#dedbd6] text-sm font-semibold">ON7</span> : <Photo name={img.name} alt="" className="h-full w-full object-cover" />}
             </button>)}
           </div>
           <div className="relative flex-1 overflow-hidden bg-[#dedbd6]">
-            {gallery[image].url ? <img key={gallery[image].url} src={gallery[image].url} alt={gallery[image].alt} className="aspect-[.84] h-full w-full object-cover" /> : product.shopifyProductId ? <div role="img" aria-label={gallery[image].alt} className="grid aspect-[.84] h-full w-full place-items-center bg-[#dedbd6] text-2xl font-semibold tracking-[-.11em]">ON7</div> : <Photo key={gallery[image].name} name={gallery[image].name} alt={gallery[image].alt} eager className="aspect-[.84] h-full w-full object-cover" />}
+            {shown.url ? <img key={shown.url} src={shown.url} alt={shown.alt} className="aspect-[.84] h-full w-full object-cover" /> : product.shopifyProductId ? <div role="img" aria-label={shown.alt} className="grid aspect-[.84] h-full w-full place-items-center bg-[#dedbd6] text-2xl font-semibold tracking-[-.11em]">ON7</div> : <Photo key={shown.name} name={shown.name} alt={shown.alt} eager className="aspect-[.84] h-full w-full object-cover" />}
             <span className="absolute top-3 left-3 bg-paper px-2.5 py-1.5 text-xs font-semibold">{product.edit === 'Bestsellers' ? 'Bestseller' : 'New'}</span>
           </div>
         </div>
@@ -377,7 +464,7 @@ function ProductPage({ product, allProducts, initialColor, add }: { product: Pro
           </div>
           <p className="mt-4 text-base leading-relaxed text-muted">{product.description}</p>
 
-          {product.hasColorOption && <><p className="mt-7 text-sm font-semibold">Colour: <span className="font-normal">{color}</span></p><div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>{color !== product.colors[0] && <p className="text-sm text-muted">Images show {product.colors[0]}.</p>}</>}
+          {product.hasColorOption && <><p className="mt-7 text-sm font-semibold">Colour: <span className="font-normal">{color}</span></p><div className="-ml-3"><Swatches product={product} value={color} setValue={setColor} /></div>{product.variants.length > 0 && !hasImagesForColor(product, color) && product.colors.some(c => hasImagesForColor(product, c)) && <p className="text-sm text-muted">No photos for {color} yet.</p>}{!colorAvailable(product, color) && <p className="text-sm text-muted">{color} is sold out.</p>}</>}
 
           <fieldset className="mt-5">
             <div className="mb-2 flex items-center justify-between gap-3">
@@ -423,14 +510,14 @@ function ProductPage({ product, allProducts, initialColor, add }: { product: Pro
           <Stars rating={r.rating} size="text-base" />
           <p className="mt-3 font-semibold">{r.title}</p>
           <blockquote className="mt-2 font-display text-[24px] leading-tight">“{r.text}”</blockquote>
-          <figcaption className="mt-4 text-sm text-muted">{r.name} · Verified style: {product.colors[0]}</figcaption>
+          <figcaption className="mt-4 text-sm text-muted">{r.name} · Verified style: {defaultColor(product)}</figcaption>
         </figure>)}</div>
         <p className="mt-7 text-sm text-muted">Illustrative reviews for this storefront preview.</p>
       </div>
     </section>
 
     <section className={`${shell} py-16 sm:py-22`}>
-      <div className="flex flex-wrap items-end justify-between gap-4"><div><p className={`${eyebrow} mb-3 text-muted`}>Pairs well with</p><h2 className={heading}>You May Also Like</h2></div><a href={catalog(product.group)} className="inline-flex min-h-11 items-center gap-3 border-b border-ink text-sm font-semibold">Shop {product.group === 'men' ? 'men' : 'women'} <Icon name="arrow" size={17} /></a></div>
+      <div className="flex flex-wrap items-end justify-between gap-4"><div><p className={`${eyebrow} mb-3 text-muted`}>Pairs well with</p><h2 className={heading}>You May Also Like</h2></div><a href={catalog(home)} className="inline-flex min-h-11 items-center gap-3 border-b border-ink text-sm font-semibold">Shop {home === 'shop' ? 'all' : home} <Icon name="arrow" size={17} /></a></div>
       <div className="mt-8 grid grid-cols-2 gap-x-3 gap-y-5 sm:gap-x-5 lg:grid-cols-4">{related.map(p => <ProductCard key={p.id} product={p} />)}</div>
     </section>
   </>
@@ -493,8 +580,12 @@ export default function App() {
     if (!shopifyConfigured) return
     let cancelled = false
     setShopifyLoading(true)
-    fetchShopifyProducts()
-      .then(items => { if (!cancelled) { setProducts(items.map(mapShopifyProduct)); setShopifyMessage(items.length ? '' : 'No published products were returned. Set products to Active and publish them to the Headless sales channel.') } })
+    Promise.all([
+      fetchShopifyProducts(),
+      // Category metafields are optional: if the token cannot read them, fall back to tags.
+      fetchShopifyProductAttributes().catch(error => { console.warn('[ON7] Could not read Target gender / Color category metafields; using tags instead.', error); return new Map<string, ShopifyProductAttributes>() }),
+    ])
+      .then(([items, attributes]) => { if (!cancelled) { setProducts(items.map((item, index) => mapShopifyProduct(item, index, attributes.get(item.id)))); setShopifyMessage(items.length ? '' : 'No published products were returned. Set products to Active and publish them to the Headless sales channel.') } })
       .catch(error => { if (!cancelled) setShopifyMessage(error instanceof Error ? error.message : 'Unable to load products from Shopify.') })
       .finally(() => { if (!cancelled) setShopifyLoading(false) })
     return () => { cancelled = true }
